@@ -25,12 +25,14 @@ import pytest
 import torch
 
 import flaggems_vllm
+from baseline import _qsa_workload as workload
 
 from . import conftest as cfg
 
-pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name == "thead",
-    reason="T-Head retains the legacy QSA interface tested in test_qsa_attention.py",
+VENDOR = flaggems_vllm.vendor_name
+_generic_qsa_only = pytest.mark.skipif(
+    VENDOR in workload.VENDOR_FP8_DTYPES,
+    reason="Generic shape coverage; vendor QSA is exercised below on its model layout",
 )
 
 
@@ -121,6 +123,63 @@ def _make_logical_indices(
 
 
 @pytest.mark.qsa_sparse_paged_attention
+@pytest.mark.skipif(
+    VENDOR not in workload.VENDOR_FP8_DTYPES, reason="Requires a vendor QSA backend"
+)
+@pytest.mark.parametrize("rows", [1, 33])
+@pytest.mark.parametrize("prefill", [True, False], ids=["prefill", "decode"])
+@pytest.mark.parametrize("fp8", [False, True], ids=["bf16-kv", "fp8-kv"])
+@torch.inference_mode()
+def test_qsa_vendor_entry(rows, prefill, fp8):
+    dtype = workload.VENDOR_FP8_DTYPES[VENDOR] if fp8 else torch.bfloat16
+    byte_fp8 = VENDOR == "thead" and fp8
+    args, kwargs = workload.build_inputs(
+        (rows, 8, min(rows, 2), 0),
+        dtype,
+        flaggems_vllm.device,
+        prefill=prefill,
+        byte_fp8=byte_fp8,
+    )
+    q, k, v, indices, table, mapping = args
+    if rows > 1:
+        # Keep valid indices past the packed count to catch implementations
+        # that use the full width or stop only at -1.
+        indices[1::3, -1] = 11
+        indices[2::3, -1] = 0
+
+    counts = indices[:, -1:].cpu()
+    cpu_indices = indices[:, :-1].cpu()
+    ranks = torch.arange(cpu_indices.shape[1])
+    cpu_indices = cpu_indices.masked_fill(ranks >= counts, -1)
+    cpu_k, cpu_v = k.cpu(), v.cpu()
+    if byte_fp8:
+        cpu_k, cpu_v = cpu_k.view(dtype), cpu_v.view(dtype)
+
+    # Convert raw cache values before gathering, so reference float8 indexing
+    # also works with PyTorch builds that cannot index float8 tensors.
+    expected = _qsa_sparse_paged_attention_reference(
+        q.cpu(),
+        cpu_k.float(),
+        cpu_v.float(),
+        cpu_indices,
+        table.cpu(),
+        mapping.cpu(),
+        q.shape[-1] ** -0.5,
+        kwargs["k_scale"],
+        kwargs["v_scale"],
+    )
+    expected = (expected.float() * kwargs["output_gate"].cpu().float().sigmoid()).to(
+        q.dtype
+    )
+
+    out = torch.full_like(q, float("nan"))
+    result = flaggems_vllm.qsa_sparse_paged_attention(*args, out=out, **kwargs)
+    assert result is out
+    torch.testing.assert_close(out.cpu(), expected, atol=0.02, rtol=0.016)
+
+
+@pytest.mark.qsa_sparse_paged_attention
+@_generic_qsa_only
 @pytest.mark.parametrize(
     "num_rows, num_query_heads, num_kv_heads, page_size, "
     "use_prefill_config, num_requests, fp8",
@@ -276,6 +335,7 @@ def test_qsa_sparse_paged_attention(
 
 
 @pytest.mark.qsa_sparse_paged_attention
+@_generic_qsa_only
 @pytest.mark.parametrize("index_kind", ["random", "group4"])
 @pytest.mark.parametrize("contiguous_kv", [False, True])
 @pytest.mark.parametrize("fp8", [False, True])
@@ -405,6 +465,7 @@ def test_qsa_sparse_paged_attention_edge_indices(
 
 
 @pytest.mark.qsa_sparse_paged_attention
+@_generic_qsa_only
 @pytest.mark.parametrize("selection_width", [17, 63, 65])
 @torch.inference_mode()
 def test_qsa_sparse_paged_attention_small_selection_width(selection_width: int) -> None:
@@ -473,6 +534,7 @@ def test_qsa_sparse_paged_attention_small_selection_width(selection_width: int) 
 
 
 @pytest.mark.qsa_sparse_paged_attention
+@_generic_qsa_only
 @pytest.mark.parametrize(
     "head_dim, group_size, fp8, selection_width",
     [
