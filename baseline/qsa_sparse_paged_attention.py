@@ -20,6 +20,7 @@ does not depend on repository package imports or data-file loading.
 """
 
 import importlib
+from functools import partial
 
 import torch
 
@@ -39,6 +40,56 @@ def native():
         return None
     op = getattr(module, OP_NAME, None)
     return op if callable(op) else None
+
+
+def _installed_module(name):
+    try:
+        return importlib.import_module(name)
+    except ModuleNotFoundError as exc:
+        if exc.name and (exc.name == name or name.startswith(f"{exc.name}.")):
+            return None
+        raise
+
+
+def vendor_native(vendor):
+    """Resolve installed vendor QSA to the packed vLLM call contract.
+
+    Add vendor providers here as their baseline packages become available.
+    """
+    if vendor == "metax":
+        module = _installed_module("vllm_metax.models.qwen4_exp.metax.ops.qsa")
+        return getattr(module, OP_NAME, None)
+
+    if vendor == "thead":
+        patch = _installed_module("vllm_sail.patch.performance.qsa_select_config")
+        module = _installed_module("vllm.models.qwen4_exp.nvidia.ops.qsa")
+        if patch is None or module is None:
+            return None
+        # The baseline environment must activate the vendor policy before pytest.
+        for rows in (1, 8, 128, 512, 2369):
+            for prefill in (True, False):
+                for fp8 in (True, False):
+                    args = (rows, 1, prefill, 2051, fp8)
+                    if module._select_config(*args) != patch.ppu_select_config(*args):
+                        raise RuntimeError(
+                            "vLLM-SAIL QSA configuration patch is not active"
+                        )
+        return getattr(module, OP_NAME, None)
+
+    if vendor == "hygon":
+        flash_attn = _installed_module("flash_attn")
+        bf16 = getattr(flash_attn, "sparse_gqa_paged_attn_func", None)
+        fp8 = getattr(flash_attn, "sparse_gqa_paged_attn_fp8_func", None)
+        if not callable(bf16) or not callable(fp8):
+            return None
+        from flaggems_vllm.runtime.backend._hygon.ops.qsa_sparse_paged_attention import (
+            _with_native_backend,
+        )
+
+        return partial(_with_native_backend, native_bf16=bf16, native_fp8=fp8)
+
+    # The MThreads vendor package still needs to expose its fixed QSA entry.
+    return None
 
 
 def grid():

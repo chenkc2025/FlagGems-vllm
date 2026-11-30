@@ -14,12 +14,6 @@
 
 """QSA performance against a vendor-native op or collected NVIDIA baseline."""
 
-import hashlib
-import importlib.util
-import os
-from functools import partial
-from pathlib import Path
-
 import pytest
 import torch
 
@@ -40,71 +34,6 @@ def _get_baseline_op():
         )
         return module.qsa_sparse_paged_attention
     return None
-
-
-def _load_vendor_source(path):
-    path = Path(path).resolve()
-    if not path.is_file():
-        raise FileNotFoundError(path)
-    spec = importlib.util.spec_from_file_location("qsa_vendor_benchmark", path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot import QSA baseline from {path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    print(
-        f"QSA baseline source {path} SHA256 {hashlib.sha256(path.read_bytes()).hexdigest()}"
-    )
-    return module.qsa_sparse_paged_attention
-
-
-def _get_vendor_baseline(vendor):
-    if vendor in ("metax", "mthreads"):
-        source = os.environ.get("FLAGGEMS_QSA_VENDOR_SOURCE")
-        if source:
-            return _load_vendor_source(source)
-        if vendor == "mthreads":
-            pytest.skip(
-                "Set FLAGGEMS_QSA_VENDOR_SOURCE to the validated MUSA vendor QSA"
-            )
-        module = base.import_vllm_benchmark_baseline(
-            "vllm_metax.models.qwen4_exp.metax.ops.qsa"
-        )
-        print(f"QSA MetaX baseline source {module.__file__}")
-        return module.qsa_sparse_paged_attention
-
-    if vendor == "thead":
-        patch = base.import_vllm_benchmark_baseline(
-            "vllm_sail.patch.performance.qsa_select_config"
-        )
-        module = base.import_vllm_benchmark_baseline(
-            "vllm.models.qwen4_exp.nvidia.ops.qsa"
-        )
-        patch.install()
-        for rows in (1, 8, 128, 512, 2369):
-            for prefill in (True, False):
-                for fp8 in (True, False):
-                    args = (rows, 1, prefill, 2051, fp8)
-                    if module._select_config(*args) != patch.ppu_select_config(*args):
-                        raise RuntimeError(
-                            "vLLM-SAIL QSA configuration patch is not active"
-                        )
-        print(f"QSA SAIL baseline source {module.__file__}; patch {patch.__file__}")
-        return module.qsa_sparse_paged_attention
-
-    if vendor == "hygon":
-        flash_attn = base.import_vllm_benchmark_baseline("flash_attn")
-        from flaggems_vllm.runtime.backend._hygon.ops.qsa_sparse_paged_attention import (
-            _with_native_backend,
-        )
-
-        print(f"QSA Hygon FlashAttention source {flash_attn.__file__}")
-        return partial(
-            _with_native_backend,
-            native_bf16=flash_attn.sparse_gqa_paged_attn_func,
-            native_fp8=flash_attn.sparse_gqa_paged_attn_fp8_func,
-        )
-
-    raise ValueError(f"No on-device QSA baseline configured for {vendor}")
 
 
 class QSASparsePagedAttentionBenchmark(base.Benchmark):
@@ -176,4 +105,7 @@ class VendorQSASparsePagedAttentionBenchmark(base.Benchmark):
 @pytest.mark.parametrize("prefill", [True, False], ids=["prefill", "decode"])
 @torch.inference_mode()
 def test_qsa_vendor_benchmark(prefill):
-    VendorQSASparsePagedAttentionBenchmark(_get_vendor_baseline(VENDOR), prefill).run()
+    reference = qsa_baseline.vendor_native(VENDOR)
+    if not callable(reference):
+        pytest.skip(f"Install the vendor QSA baseline for {VENDOR}")
+    VendorQSASparsePagedAttentionBenchmark(reference, prefill).run()
