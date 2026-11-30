@@ -931,9 +931,11 @@ def _fp8_qsa_kernel(
 
     # The packed selection buffer carries one TRAILING COUNT COLUMN per row
     # (column TOPK of a TOPK+1-wide buffer): the row's valid-entry count,
-    # written by the expand kernel. It is never a token index — the tile loop
-    # and the index load below only ever cover columns [0, TOPK).
-    valid_count = tl.load(indices_ptr + row * stride_indices_row + TOPK)
+    # written by the expand kernel. It bounds both the tile loop and the
+    # index load in a partially filled tile.
+    valid_count = tl.minimum(
+        tl.load(indices_ptr + row * stride_indices_row + TOPK), TOPK
+    )
 
     head_offsets = tl.arange(0, BLOCK_M)
     dim_offsets = tl.arange(0, HEAD_DIM)
@@ -976,13 +978,13 @@ def _fp8_qsa_kernel(
     # here for the exp2-based online softmax.
     score_scale = softmax_scale * 1.4426950408889634
 
-    tile_end = tl.minimum(NUM_TILES, tl.cdiv(tl.minimum(valid_count, TOPK), BLOCK_N))
+    tile_end = tl.minimum(NUM_TILES, tl.cdiv(valid_count, BLOCK_N))
 
     for tile in range(split_id, tile_end, NUM_SPLITS):
         columns = tile * BLOCK_N + column_offsets
         logical_token = tl.load(
             indices_ptr + row * stride_indices_row + columns,
-            mask=columns < TOPK,
+            mask=columns < valid_count,
             other=-1,
         )
         safe_token = tl.maximum(logical_token, 0)
