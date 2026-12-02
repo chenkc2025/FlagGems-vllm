@@ -183,7 +183,7 @@ RECORDS = (
 REPRESENTATIVE_RECORDS = tuple(RECORDS[i] for i in (0, 14, 50, 105, 115, 163))
 
 
-def build_inputs(record, kv_dtype, device, *, prefill, byte_fp8=False):
+def build_inputs(record, kv_dtype, device, *, prefill, byte_fp8=False, grouped=False):
     """Build the same packed-index inputs for both implementations."""
     rows, blocks, requests, _ = record
     page_size, table_width, head_dim = 784, 88, 256
@@ -217,11 +217,18 @@ def build_inputs(record, kv_dtype, device, *, prefill, byte_fp8=False):
     table = page_order[table_positions % blocks].reshape(requests, table_width)
     token_to_req = row_ids * requests // rows
     capacity = table_width * page_size
-    selected = torch.randperm(capacity, device=device)[:count]
     indices = torch.full(
         (rows, selection_width + 1), -1, device=device, dtype=torch.int32
     )
-    indices[:, :count] = (selected + row_ids[:, None]) % capacity
+    if grouped:
+        subpage_count = capacity // 4
+        selected = torch.randperm(subpage_count, device=device)[: count // 4]
+        starts = ((selected + row_ids[:, None]) % subpage_count) * 4
+        lanes = torch.arange(4, device=device)
+        indices[:, :count] = (starts[:, :, None] + lanes).flatten(1)
+    else:
+        selected = torch.randperm(capacity, device=device)[:count]
+        indices[:, :count] = (selected + row_ids[:, None]) % capacity
     indices[:, -1] = count
     return (q, k, v, indices, table.to(torch.int32), token_to_req), {
         "use_prefill_config": prefill,

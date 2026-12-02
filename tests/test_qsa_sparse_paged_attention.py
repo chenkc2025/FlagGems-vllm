@@ -147,17 +147,30 @@ def test_qsa_vendor_entry(rows, prefill, fp8):
         indices[1::3, -1] = 11
         indices[2::3, -1] = 0
 
+    expected = _vendor_qsa_reference(args, kwargs, byte_fp8)
+    expected = (expected.float() * kwargs["output_gate"].cpu().float().sigmoid()).to(
+        q.dtype
+    )
+    out = torch.full_like(q, float("nan"))
+    result = flaggems_vllm.qsa_sparse_paged_attention(*args, out=out, **kwargs)
+    assert result is out
+    torch.testing.assert_close(out.cpu(), expected, atol=0.02, rtol=0.016)
+
+
+def _vendor_qsa_reference(args, kwargs, byte_fp8=False):
+    q, k, v, indices, table, mapping = args
     counts = indices[:, -1:].cpu()
     cpu_indices = indices[:, :-1].cpu()
     ranks = torch.arange(cpu_indices.shape[1])
     cpu_indices = cpu_indices.masked_fill(ranks >= counts, -1)
     cpu_k, cpu_v = k.cpu(), v.cpu()
     if byte_fp8:
+        dtype = workload.VENDOR_FP8_DTYPES[VENDOR]
         cpu_k, cpu_v = cpu_k.view(dtype), cpu_v.view(dtype)
 
     # Convert raw cache values before gathering, so reference float8 indexing
     # also works with PyTorch builds that cannot index float8 tensors.
-    expected = _qsa_sparse_paged_attention_reference(
+    return _qsa_sparse_paged_attention_reference(
         q.cpu(),
         cpu_k.float(),
         cpu_v.float(),
@@ -168,14 +181,51 @@ def test_qsa_vendor_entry(rows, prefill, fp8):
         kwargs["k_scale"],
         kwargs["v_scale"],
     )
+
+
+@pytest.mark.qsa_sparse_paged_attention
+@pytest.mark.skipif(VENDOR != "metax", reason="Requires the MetaX backend")
+@pytest.mark.parametrize("prefill", [True, False], ids=["prefill", "decode"])
+@torch.inference_mode()
+def test_qsa_metax_grouped(prefill):
+    from flaggems_vllm.runtime.backend._metax.ops.qsa_sparse_paged_attention import (
+        qsa_sparse_paged_attention_flash,
+        qsa_sparse_paged_attention_fma,
+        qsa_sparse_paged_attention_mma,
+    )
+
+    from . import accuracy_utils as utils
+
+    args, kwargs = workload.build_inputs(
+        (4, 8, 2, 0),
+        torch.bfloat16,
+        flaggems_vllm.device,
+        prefill=prefill,
+        grouped=True,
+    )
+    q, _, _, indices, _, _ = args
+    indices[:, -1] = torch.tensor([0, 11, 129, 2048], device=q.device)
+    reference_args = tuple(utils.to_reference(tensor) for tensor in args)
+    expected = _vendor_qsa_reference(reference_args, kwargs)
+    out = torch.empty((*q.shape[:2], 2 * q.shape[2]), device=q.device, dtype=q.dtype)[
+        ..., : q.shape[2]
+    ]
+    for op, hint in (
+        (qsa_sparse_paged_attention_flash, None),
+        (qsa_sparse_paged_attention_fma, None),
+        (qsa_sparse_paged_attention_mma, 2048),
+    ):
+        result = op(
+            *args, prefill, out=out, compress_ratio=4, selection_count_hint=hint
+        )
+        assert result is out
+        utils.gems_assert_close(out.cpu(), expected, dtype=q.dtype, atol=0.02)
     expected = (expected.float() * kwargs["output_gate"].cpu().float().sigmoid()).to(
         q.dtype
     )
-
-    out = torch.full_like(q, float("nan"))
     result = flaggems_vllm.qsa_sparse_paged_attention(*args, out=out, **kwargs)
     assert result is out
-    torch.testing.assert_close(out.cpu(), expected, atol=0.02, rtol=0.016)
+    utils.gems_assert_close(out.cpu(), expected, dtype=q.dtype, atol=0.02)
 
 
 @pytest.mark.qsa_sparse_paged_attention

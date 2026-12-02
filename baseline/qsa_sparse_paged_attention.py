@@ -20,6 +20,7 @@ does not depend on repository package imports or data-file loading.
 """
 
 import importlib
+import inspect
 from functools import partial
 
 import torch
@@ -51,14 +52,37 @@ def _installed_module(name):
         raise
 
 
+def metax_vendor_entry():
+    module = _installed_module("vllm_metax.models.qwen4_exp.metax.ops.qsa")
+    return getattr(module, OP_NAME, None)
+
+
+def metax_uses_small_interface(op):
+    parameters = inspect.signature(op).parameters
+    return {"compress_ratio", "selection_count_hint"} <= parameters.keys()
+
+
+def _metax_complete(
+    op, *args, use_prefill_config, out=None, k_scale=None, v_scale=None, output_gate
+):
+    from flaggems_vllm.runtime.backend._metax.ops._qsa_subpages import apply_output_gate
+
+    if args[1].dtype != torch.bfloat16:
+        raise ValueError("The installed MetaX QSA small interface requires BF16 KV")
+    raw = op(*args, use_prefill_config, out=out, compress_ratio=4)
+    return apply_output_gate(raw, output_gate)
+
+
 def vendor_native(vendor):
     """Resolve installed vendor QSA to the packed vLLM call contract.
 
     Add vendor providers here as their baseline packages become available.
     """
     if vendor == "metax":
-        module = _installed_module("vllm_metax.models.qwen4_exp.metax.ops.qsa")
-        return getattr(module, OP_NAME, None)
+        op = metax_vendor_entry()
+        if callable(op) and metax_uses_small_interface(op):
+            return partial(_metax_complete, op)
+        return op
 
     if vendor == "thead":
         patch = _installed_module("vllm_sail.patch.performance.qsa_select_config")
